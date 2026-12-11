@@ -7035,6 +7035,173 @@ URL: https://holdyounger.github.io/10-操作系统/Mac/Xcode/
 
 将得到 Xcode 程序文件，将其拖动到访达的 APPLication 文件夹即可。
 
+# 【win】WSL 直连 VMware 虚拟机：网络排查与 SSH 打通
+
+URL: https://holdyounger.github.io/10-操作系统/Windows/【win】WSL直连VMware虚拟机网络排查与SSH打通/
+更新: 2026-11-26 14:18
+
+> 概述：WSL2 镜像网络模式下访问 VMware 虚拟机的排错实录。从 `.wslconfig` 配置冲突修复入手，用「两步 ping」把问题定位到虚拟机侧还是 WSL 侧，最后用 Windows 端口转发打通 SSH。
+
+## 1. 问题现象
+
+目标：在 WSL2（Ubuntu 26.04）里 SSH 直连 Windows 宿主上运行的 VMware 虚拟机。
+
+启动 WSL 时先报了两段配置警告：
+
+```
+wsl: experimental.networkingMode:C:\Users\shimingming\.wslconfig 中的配置键"9"重复
+     (wsl2.networkingMode:C:\Users\shimingming\.wslconfig 中的键"6"冲突)
+wsl: 使用镜像网络模式时，wsl2.localhostForwarding 设置无效
+```
+
+随后 WSL 内 `ping` 虚拟机 IP 不通。
+
+## 2. 先修 `.wslconfig`
+
+原配置里新旧两处 `networkingMode` 同时存在，且镜像模式下 `localhostForwarding` 是无效项：
+
+```ini
+[wsl2]
+memory=12GB
+swap=4GB
+processors=8
+localhostForwarding=true      # 镜像模式下无效，删
+networkingMode=mirrored
+
+[experimental]
+networkingmode = mirrored     # 旧的写法，与上面冲突，删
+```
+
+清理后只保留：
+
+```ini
+[wsl2]
+memory=12GB
+swap=4GB
+processors=8
+networkingMode=mirrored
+```
+
+改完必须让配置重新加载：
+
+```powershell
+wsl --shutdown
+```
+
+> 镜像模式（`networkingMode=mirrored`）下 WSL 与 Windows 共享网络栈，`localhost` 两端互通，不需要查询宿主 IP，也不需要端口转发即可访问 Windows 上的服务。
+
+## 3. 两步 ping 定位法
+
+不要一上来就改网络配置，先用两次 ping 把问题划到正确的层：
+
+| 步骤 | 命令 | 结果判定 |
+| --- | --- | --- |
+| ① Windows 宿主 ping 虚拟机 | `ping <虚拟机IP>` | 不通 → 与 WSL 无关，是虚拟机网络/防火墙/关机问题 |
+| ② WSL 里 ping 虚拟机 | `ping <虚拟机IP>` | ①通②不通 → WSL 路由/镜像模式限制；①②都通 → 网络已打通，问题在 SSH 服务 |
+
+这一步是整套排查的关键——很多时候「WSL ping 不通」只是因为 ping 了一个**已关机的虚拟机**。
+
+## 4. 实录：本次诊断过程
+
+用 Windows 侧命令直接取证（不需要进 WSL）：
+
+```bash
+ipconfig                    # 看虚拟网卡网段
+route print                 # 看直连路由
+arp -a                      # 看网段内活动主机
+tasklist | grep -i vmware   # 看虚拟机进程
+```
+
+查到的事实：
+
+| 检查项 | 结果 |
+| --- | --- |
+| 物理网卡 | `10.18.132.164/23`，网关 `10.18.132.1` |
+| VMnet8（NAT） | `192.168.9.1/24` |
+| VMnet1（Host-only） | `192.168.254.1/24` |
+| `192.168.9.129` | Windows 宿主自己 ping 也超时 → **该虚拟机已关机**，ARP 表只是残留缓存 |
+| 网段扫描结果 | 唯一在线主机是 `192.168.9.158` |
+| Windows → `192.168.9.158` | 0% 丢包，<1ms |
+| `192.168.9.158:22` | OPEN |
+| `vmware-vmx.exe` | 正在运行 |
+
+**结论**：ping 不通是因为目标 IP 写错了（`.129` 已关机），在线的虚拟机是 `.158`。镜像模式本身没问题。
+
+> 排错技巧：`arp -a` 里的动态条目会残留，不能直接当作「主机在线」的证据；要用 `ping` 或网段扫描重新确认。
+
+## 5. SSH 打通
+
+### 5.1 直连（网络层已通时）
+
+```bash
+ssh <用户名>@192.168.9.158
+```
+
+### 5.2 绕行：Windows 端口转发（镜像模式隔离时用）
+
+如果确认 Windows 能 ping 通、WSL 却不通（镜像模式对 VMware 虚拟网卡的已知隔离问题），利用「镜像模式下 WSL 的 localhost 就是 Windows」这一点，在 Windows 上做端口转发（管理员 PowerShell）：
+
+```powershell
+netsh interface portproxy add v4tov4 `
+  listenport=2222 listenaddress=127.0.0.1 `
+  connectport=22 connectaddress=192.168.9.158
+```
+
+WSL 里直连：
+
+```bash
+ssh <用户名>@localhost -p 2222
+```
+
+这个方案不依赖 ICMP，SSH 一定能通。查看/删除转发规则：
+
+```powershell
+netsh interface portproxy show all
+netsh interface portproxy delete v4tov4 listenport=2222 listenaddress=127.0.0.1
+```
+
+### 5.3 一劳永逸：虚拟机改桥接
+
+把 VMware 虚拟机网络改成**桥接模式**，让它拿到物理网段 `10.18.x.x` 的 IP，与 WSL 镜像的物理网卡同网段。这样 Windows 和 WSL 都能直接 `ssh user@IP`，不需要端口转发。
+
+## 6. 免密登录（可选）
+
+在 WSL 里生成密钥并推送公钥：
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_vm
+ssh-copy-id -i ~/.ssh/id_ed25519_vm.pub <用户名>@192.168.9.158
+```
+
+Windows OpenSSH Server 对 `authorized_keys` 权限敏感，若推送后仍要密码，在 Windows PowerShell 修正：
+
+```powershell
+icacls C:\Users\<用户名>\.ssh\authorized_keys /inheritance:r
+icacls C:\Users\<用户名>\.ssh\authorized_keys /grant "<用户名>:F"
+```
+
+配置别名，以后 `ssh vm` 即可：
+
+```
+Host vm
+    HostName 192.168.9.158
+    User <用户名>
+    IdentityFile ~/.ssh/id_ed25519_vm
+```
+
+## 7. 常见问题速查
+
+- **Connection refused** → 虚拟机 sshd 未启动，或防火墙拦了 22
+- **Permission denied** → 用户名/密码错误，或 `authorized_keys` 权限不对
+- **Windows ping 通、WSL ping 不通** → 镜像模式对虚拟网卡隔离，用 5.2 端口转发
+- **Windows 也 ping 不通** → 虚拟机没开机 / IP 写错 / VirtualBox NAT 模式（IP 为 `10.0.2.15`，宿主不可直连，必须改桥接或配端口转发）
+- **IP 是 `169.254.x.x`** → 虚拟机没拿到 DHCP 地址，检查虚拟网卡
+
+## 参考资料
+
+- [Accessing network applications with WSL — Microsoft Learn](https://learn.microsoft.com/en-us/windows/wsl/networking)
+- [netsh interface portproxy — Microsoft Learn](https://learn.microsoft.com/en-us/windows-server/networking/technologies/netsh/netsh-interface-portproxy)
+
 # 查看编译的lib文件运行库
 
 URL: https://holdyounger.github.io/10-操作系统/Windows/查看编译的lib文件运行库/
@@ -34140,6 +34307,51 @@ intelppm         fffff880'052d5000 - fffff880'052eb000  (88 KB)
 | 符号路径 | `SRV*C:\symbols*https://msdl.microsoft.com/download/symbols` |
 | 分析脚本 | `C:\Users\Montarius\run_cdb.ps1` |
 | 分析输出 | `C:\Users\Montarius\bsod_epsvh_full.txt` |
+
+# 【WIN】WFP驱动 Win7 x86 卸载0x7E蓝屏：根因定位与修复验证
+
+URL: https://holdyounger.github.io/10-操作系统/Windows/Winkernel/WFP驱动Win7x86卸载0x7E蓝屏排查/
+更新: 2026-12-11
+
+> [!INFO] 概述
+> 一款 WFP 网络过滤驱动在 Win7 x86 靶机卸载时必现 0x7E 蓝屏（19 个历史 dump 均落在同一 Rva），全程 WinDbg 活调试（串行命名管道）定位到老版本 fwpkclnt.sys 的缺陷路径，最终以调整 callout 拆除顺序规避。靶机 IP、驱动产物哈希等内部信息已脱敏。
+
+## 结论
+
+- **根因**：Win7 x86 的 fwpkclnt.sys（2010-11-20 SP1 RTM 基线 7601.17514，x86）在
+  `FwpsCalloutUnregisterById0` 的 BFE-RPC/ALPC 往返路径中存在 NULL 指针缺陷：
+  内部校验函数 `cmp [ecx+24h],eax` 收到 NULL 入参 → C0000005 → 0x7E。
+- **触发条件**：驱动卸载时（ExpWorkerThread 上的 IopLoadUnloadDriver work item）调用
+  `FwpsCalloutUnregisterById0`，fwpkclnt 经 msrpc!NdrClientCall2 →
+  ZwAlpcSendWaitReceivePort（ALPC 同步往返 BFE 服务）后拿 NULL 对象做校验。
+- **修复**：调整 UnregWfp 拆除顺序——先删引擎侧对象（FwpmCalloutDeleteByKey0 ×2、
+  FwpmSubLayerDeleteByKey0、FwpmProviderDeleteByKey0）并 FwpmEngineClose0 关闭会话，
+  再执行 FwpsCalloutUnregisterById0（保留 BUSY 重试循环）。
+
+## 定位过程（WinDbg 活调试，命名管道 COM2）
+
+1. 全局 dbgsettings 改 COM2（`bcdedit /dbgsettings SERIAL DEBUGPORT:2 BAUDRATE:115200`）
+   —— 注意 `bcdedit /set debugport 2` 只写启动项 legacy 元素，Win7 不认；且改完必须
+   软重启（硬断电会丢 BCD 未刷盘写入）。
+2. `ba e1 nt!ExWorkerQueue+0x3e` 执行断点：所有历史 dump 的 EIP RVA 0x146d3e 实为
+   ExWorkerQueue+0x3e（NX 数据页执行违例）；活调试下在跳入前断住，栈未损坏。
+3. bisect 断点（UnregWfp 每个拆除调用点）序列：UNLOAD_ENTRY → FILTER_DEL_V4 →
+   FILTER_DEL_V6 → UNREG_WAIT_V4 → 7E（V6 拆除点未达）。
+4. 故障指令反汇编证实是 fwpkclnt 真实函数（非野跳转），参数为 NULL。
+
+## 修复验证（2026-12-04 15:29 部署，内网 Win7 7601 x86 靶机）
+
+- 重新构建的驱动（out/bin/x86/*.sys）
+- 无流量 5 轮 start/stop：全部 RUNNING→STOPPED，零蓝屏（留痕 cycle_fix_result.txt）
+- 带流量 3 轮（HTTPS 200）：全部干净，零蓝屏（留痕 cycle_traffic_result.txt）
+- Minidump 无新增（最新 dump 均为修复部署前产生）
+- 对照基线：旧版驱动同等场景卸载边界必崩（19 个历史 dump）
+
+## 遗留事项
+
+- fwpkclnt.sys 为 SP1 RTM 老版本；用户环境无法保证补丁级别，驱动侧顺序规避是
+  必要兜底。后续可评估是否需要在 x64 侧同样调整（预防性一致）。
+- 旧 fwpkclnt 的缺陷是否影响驱动加载路径（同 RPC 机制）未复现异常，暂不处理。
 
 # 通过PDB在PE中查找函数
 
